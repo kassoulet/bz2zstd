@@ -479,11 +479,16 @@ fn main() -> Result<()> {
                             let to = ((end_bit + 7) / 8 + PAGE - 1) / PAGE * PAGE;
                             let to = to.min(mmap.len() as u64);
                             if to > from {
-                                let _ = mmap.advise_range(
-                                    memmap2::Advice::DontNeed,
-                                    from as usize,
-                                    (to - from) as usize,
-                                );
+                                // SAFETY: the mapping is read-only and file-backed (shared), so
+                                // MADV_DONTNEED only drops resident pages; later reads refault
+                                // them from the page cache with identical contents.
+                                let _ = unsafe {
+                                    mmap.unchecked_advise_range(
+                                        memmap2::UncheckedAdvice::DontNeed,
+                                        from as usize,
+                                        (to - from) as usize,
+                                    )
+                                };
                             }
                         }
 
