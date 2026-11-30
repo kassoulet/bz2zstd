@@ -8,9 +8,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- `bz2zstd -j` now defaults to the number of physical cores instead of logical cores (SMT threads cost ~75% more CPU for 0-9% speed)
 - **Breaking:** `scan_blocks` now takes an `Arc<T: AsRef<[u8]>>` instead of `&[u8]`, avoiding a full copy of the input (e.g. memory-mapped files)
 
 ### Fixed
+- Peak memory no longer grows to the input size: the scanner processed chunks from the end of the file backwards (rayon LIFO), paging in the whole input before decoding started (16.7 GB RSS at `-j1` on a 92 GiB file)
+- `bz2zstd` now also releases the input pages shared by two adjacent blocks (one page per block was never released)
 - Block CRC is now verified; corrupt or truncated blocks return an error instead of silently producing bad/short output
 - `Bz2Decoder::read` returns an `InvalidData` error (after all preceding valid blocks) instead of a clean EOF when a block fails
 - `Bz2Decoder` no longer buffers an unbounded number of out-of-order blocks

@@ -180,12 +180,12 @@ version = "0.0.0"
 dependencies = [
  "arbitrary",
  "libfuzzer-sys",
- "parallel_bzip2",
+ "parallel_bzip2_decoder",
 ]
 
 [[package]]
-name = "parallel_bzip2"
-version = "0.1.0"
+name = "parallel_bzip2_decoder"
+version = "0.2.1"
 dependencies = [
  "aho-corasick",
  "anyhow",

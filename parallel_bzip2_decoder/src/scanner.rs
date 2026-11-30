@@ -155,11 +155,16 @@ impl Scanner {
             .build()
             .unwrap();
 
-        // Use pool.scope to allow borrowing `data` in the closure.
+        // Use pool.scope_fifo to allow borrowing `data` in the closure.
         // This blocks until all tasks are finished, which is desired behavior since
         // we're in a dedicated scanner thread sending results via channel.
-
-        pool.scope(|s| {
+        //
+        // FIFO matters: with plain `scope`/`spawn`, the worker running this loop pops its
+        // own tasks LIFO and scans the file from the END backwards. The consumer accepts
+        // those out-of-order chunks without blocking (it waits for chunk 0), so the whole
+        // input gets paged in before the first block is decoded (RSS ~ input size).
+        // In FIFO order the bounded channel really limits how far the scan runs ahead.
+        pool.scope_fifo(|s| {
             for i in 0..num_chunks {
                 let sender = sender.clone();
                 let start = i * chunk_size;
@@ -168,7 +173,7 @@ impl Scanner {
                 let scan_end = std::cmp::min(end + overlap, len);
                 let slice = &data[start..scan_end];
 
-                s.spawn(move |_| {
+                s.spawn_fifo(move |_| {
                     let mut local_markers = Vec::new();
 
                     // Aho-Corasick finds all pattern matches in O(n) time

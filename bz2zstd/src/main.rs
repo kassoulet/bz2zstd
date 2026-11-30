@@ -68,7 +68,8 @@ struct Args {
     #[arg(short = 'z', long, default_value_t = 9, value_parser = clap::value_parser!(i32).range(-7..=22))]
     zstd_level: i32,
 
-    /// Number of threads to use (default = number of logical cores)
+    /// Number of threads to use (default = number of physical cores; SMT threads add
+    /// CPU time but almost no speed)
     #[arg(short = 'j', long)]
     jobs: Option<usize>,
 
@@ -107,6 +108,40 @@ fn peak_rss_mb() -> Option<u64> {
     Some(kb / 1024)
 }
 
+/// Number of physical CPU cores usable by this process.
+///
+/// Counts distinct (package, core) pairs in Linux sysfs, capped by
+/// `available_parallelism()` (which honours affinity masks and cgroup quotas).
+/// Falls back to `available_parallelism()` when the topology can't be read.
+fn physical_cores() -> usize {
+    let logical = thread::available_parallelism().map_or(1, |n| n.get());
+    let read = |p: std::path::PathBuf| std::fs::read_to_string(p).ok();
+    let mut cores = std::collections::HashSet::new();
+    if let Ok(dir) = std::fs::read_dir("/sys/devices/system/cpu") {
+        for entry in dir.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            let is_cpu = name
+                .strip_prefix("cpu")
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+            if !is_cpu {
+                continue;
+            }
+            let topo = entry.path().join("topology");
+            if let (Some(pkg), Some(core)) = (
+                read(topo.join("physical_package_id")),
+                read(topo.join("core_id")),
+            ) {
+                cores.insert((pkg.trim().to_owned(), core.trim().to_owned()));
+            }
+        }
+    }
+    match cores.len() {
+        0 => logical,
+        n => n.min(logical),
+    }
+}
+
 fn main() -> Result<()> {
     let args = Args::parse();
 
@@ -114,14 +149,13 @@ fn main() -> Result<()> {
     // This prevents a panic in the worker threads later
     zstd::bulk::Compressor::new(args.zstd_level).context("Invalid zstd compression level")?;
 
-    // Configure global thread pool if user specified thread count
-    // This affects all Rayon parallel iterators in the application
-    if let Some(jobs) = args.jobs {
-        rayon::ThreadPoolBuilder::new()
-            .num_threads(jobs)
-            .build_global()
-            .context("Failed to build global thread pool")?;
-    }
+    // Configure the global thread pool (affects all Rayon parallel iterators).
+    // Default to physical cores: on SMT CPUs the extra logical threads gave 0-9% more
+    // speed for ~75% more CPU time in our measurements.
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(args.jobs.unwrap_or_else(physical_cores))
+        .build_global()
+        .context("Failed to build global thread pool")?;
 
     // Memory-map the input file for efficient random access
     // Benefits:
@@ -431,15 +465,19 @@ fn main() -> Result<()> {
                         progress.inc((end_bit - start_bit + 7) / 8);
 
                         // This block's input is no longer needed: drop its pages from the
-                        // page cache mapping so RSS doesn't grow to the size of the input.
-                        // Only whole pages inside the block are released (edges are shared
-                        // with neighbouring blocks); errors are ignored, it's just a hint.
+                        // process mapping so RSS doesn't grow to the size of the input.
+                        // The range is rounded OUTWARD: edge pages shared with a neighbouring
+                        // block are released too. That is safe on a read-only shared file
+                        // mapping (a neighbour still reading it just refaults it from the page
+                        // cache); rounding inward leaked one page per block (~14 GB on a
+                        // 3.5M-block file). Errors are ignored, it's just a hint.
                         // ponytail: assumes 4 KiB pages; on larger pages the call fails harmlessly.
                         #[cfg(unix)]
                         {
                             const PAGE: u64 = 4096;
-                            let from = (start_bit / 8 + PAGE - 1) / PAGE * PAGE;
-                            let to = (end_bit / 8) / PAGE * PAGE;
+                            let from = (start_bit / 8) / PAGE * PAGE;
+                            let to = ((end_bit + 7) / 8 + PAGE - 1) / PAGE * PAGE;
+                            let to = to.min(mmap.len() as u64);
                             if to > from {
                                 let _ = mmap.advise_range(
                                     memmap2::Advice::DontNeed,
