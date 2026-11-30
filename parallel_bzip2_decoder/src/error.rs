@@ -48,6 +48,17 @@ pub enum Bz2Error {
         /// CRC computed over the decompressed data
         actual: u32,
     },
+
+    /// The combined CRC stored in a stream footer does not match the stream's blocks
+    /// (corrupt, truncated, or reordered data).
+    StreamCrcMismatch {
+        /// Bit offset of the end-of-stream marker
+        offset: u64,
+        /// Combined CRC stored in the stream footer
+        expected: u32,
+        /// Combined CRC computed from the blocks' CRCs
+        actual: u32,
+    },
 }
 
 impl fmt::Display for Bz2Error {
@@ -86,6 +97,15 @@ impl fmt::Display for Bz2Error {
                 "Block CRC mismatch at bit offset {}: expected {:08x}, got {:08x}",
                 offset, expected, actual
             ),
+            Bz2Error::StreamCrcMismatch {
+                offset,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "Stream CRC mismatch at bit offset {}: expected {:08x}, got {:08x}",
+                offset, expected, actual
+            ),
         }
     }
 }
@@ -100,6 +120,7 @@ impl std::error::Error for Bz2Error {
             Bz2Error::DecompressionLimitExceeded { .. } => None,
             Bz2Error::CompressedBlockLimitExceeded { .. } => None,
             Bz2Error::CrcMismatch { .. } => None,
+            Bz2Error::StreamCrcMismatch { .. } => None,
         }
     }
 }

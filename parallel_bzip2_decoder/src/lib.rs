@@ -116,6 +116,9 @@ use std::sync::Arc;
 /// 1. **Scanner thread**: Performs parallel chunk-based scanning
 /// 2. **Reordering thread**: Collects chunks and converts markers to block boundaries
 ///
+/// This low-level scan does **not** validate the stream (header, stream CRC, missing
+/// end-of-stream marker); use [`scan_blocks_checked`] when the input is untrusted.
+///
 /// # Arguments
 ///
 /// * `data` - The bzip2 compressed data to scan
@@ -150,8 +153,50 @@ where
     // Channel for sending block boundaries to the caller
     // Buffer size of 100 allows good throughput without excessive memory use
     let (task_sender, task_receiver) = bounded(100);
+    run_scan(data, false, move |item| match item {
+        Ok(range) => task_sender.send(range).is_ok(),
+        Err(_) => false, // unreachable without validation
+    });
+    task_receiver
+}
 
+/// Like [`scan_blocks`], but also validates the stream structure.
+///
+/// Items are `Ok((start_bit, end_bit))` for each block. A structural problem is reported
+/// as a single trailing `Err` (after every block that precedes it), and the channel then
+/// closes. The checks are:
+///
+/// - the data starts with a `BZh1`..`BZh9` stream header;
+/// - every stream's stored combined CRC matches its blocks' CRCs;
+/// - every stream ends with an end-of-stream marker (a file cut at a block boundary,
+///   or with its footer removed, is an error), and at least one stream is present.
+///
+/// Per-block integrity (block CRC, size limits) is checked when each block is decoded.
+pub fn scan_blocks_checked<T>(data: Arc<T>) -> crossbeam_channel::Receiver<Result<(u64, u64)>>
+where
+    T: AsRef<[u8]> + Send + Sync + 'static + ?Sized,
+{
+    let (task_sender, task_receiver) = bounded(100);
+    run_scan(data, true, move |item| task_sender.send(item).is_ok());
+    task_receiver
+}
+
+/// Shared scanner driver. `emit` returns `false` when the consumer is gone.
+/// With `validate`, structural errors are emitted as `Err` and scanning stops.
+fn run_scan<T, F>(data: Arc<T>, validate: bool, emit: F)
+where
+    T: AsRef<[u8]> + Send + Sync + 'static + ?Sized,
+    F: Fn(Result<(u64, u64)>) -> bool + Send + 'static,
+{
     std::thread::spawn(move || {
+        let bytes: &[u8] = data.as_ref().as_ref();
+        if validate {
+            if let Err(e) = check_stream_header(bytes) {
+                emit(Err(e));
+                return;
+            }
+        }
+
         let scanner = Scanner::new();
         // Small buffer for chunks to prevent scanning too far ahead
         // This maintains cache locality and limits memory usage
@@ -167,6 +212,7 @@ where
         let mut chunk_buffer: HashMap<usize, Vec<(u64, MarkerType)>> = HashMap::new();
         let mut next_chunk_idx = 0;
         let mut current_block_start: Option<u64> = None;
+        let mut validator = StreamValidator::new(bytes);
 
         for (idx, markers) in chunk_rx {
             chunk_buffer.insert(idx, markers);
@@ -178,8 +224,14 @@ where
                         MarkerType::Block => {
                             // Block marker: end previous block (if any) and start new one
                             if let Some(start) = current_block_start {
-                                if task_sender.send((start, marker_pos)).is_err() {
+                                if !emit(Ok((start, marker_pos))) {
                                     return; // Receiver dropped, stop scanning
+                                }
+                            }
+                            if validate {
+                                if let Err(e) = validator.on_block(marker_pos) {
+                                    emit(Err(e));
+                                    return;
                                 }
                             }
                             current_block_start = Some(marker_pos);
@@ -187,10 +239,16 @@ where
                         MarkerType::Eos => {
                             // End-of-stream marker: end current block
                             if let Some(start) = current_block_start {
-                                if task_sender.send((start, marker_pos)).is_err() {
+                                if !emit(Ok((start, marker_pos))) {
                                     return;
                                 }
                                 current_block_start = None;
+                            }
+                            if validate {
+                                if let Err(e) = validator.on_eos(marker_pos) {
+                                    emit(Err(e));
+                                    return;
+                                }
                             }
                         }
                     }
@@ -199,14 +257,103 @@ where
             }
         }
 
-        // Handle edge case: block without EOS marker (truncated file)
-        if let Some(start) = current_block_start {
-            let end = (data.as_ref().as_ref().len() as u64) * 8;
-            let _ = task_sender.send((start, end));
+        if validate {
+            // A block with no end-of-stream marker (truncated file), or no stream at all.
+            if let Err(e) = validator.finish() {
+                emit(Err(e));
+            }
+        } else if let Some(start) = current_block_start {
+            // Unvalidated mode: hand the unterminated block to the decoder as-is.
+            let _ = emit(Ok((start, (bytes.len() as u64) * 8)));
         }
     });
+}
 
-    task_receiver
+/// Checks that `data` starts with a bzip2 stream header (`BZh` + level `1`..`9`).
+pub fn check_stream_header(data: &[u8]) -> Result<()> {
+    match data.get(..4) {
+        Some([b'B', b'Z', b'h', b'1'..=b'9']) => Ok(()),
+        _ => Err(Bz2Error::InvalidFormat(
+            "not a bzip2 file: missing 'BZh1'..'BZh9' stream header".into(),
+        )),
+    }
+}
+
+/// Validates stream structure while block/end-of-stream markers are seen in file order.
+///
+/// Block CRCs are verified when blocks are decoded; this adds the checks that need the
+/// whole stream: the combined CRC in each stream footer, and that every stream is
+/// terminated. Feed it every marker in order, then call [`finish`](Self::finish).
+#[derive(Debug)]
+pub struct StreamValidator<'a> {
+    data: &'a [u8],
+    combined: u32,
+    open: bool,
+    streams: u64,
+}
+
+impl<'a> StreamValidator<'a> {
+    /// Creates a validator over the complete input.
+    pub fn new(data: &'a [u8]) -> Self {
+        Self {
+            data,
+            combined: 0,
+            open: false,
+            streams: 0,
+        }
+    }
+
+    /// Number of complete (terminated and CRC-checked) streams seen so far.
+    pub fn streams(&self) -> u64 {
+        self.streams
+    }
+
+    /// Records a block marker at `start_bit`, folding its stored CRC into the stream CRC.
+    pub fn on_block(&mut self, start_bit: u64) -> Result<()> {
+        let crc = read_u32_bits(self.data, start_bit + 48).ok_or_else(|| {
+            Bz2Error::InvalidFormat(format!("block at bit offset {} is truncated", start_bit))
+        })?;
+        self.open = true;
+        self.combined = self.combined.rotate_left(1) ^ crc;
+        Ok(())
+    }
+
+    /// Records an end-of-stream marker at `eos_bit` and checks the stored combined CRC.
+    pub fn on_eos(&mut self, eos_bit: u64) -> Result<()> {
+        let expected = read_u32_bits(self.data, eos_bit + 48).ok_or_else(|| {
+            Bz2Error::InvalidFormat(format!(
+                "stream footer at bit offset {} is truncated",
+                eos_bit
+            ))
+        })?;
+        let actual = self.combined;
+        self.combined = 0;
+        self.open = false;
+        if expected != actual {
+            return Err(Bz2Error::StreamCrcMismatch {
+                offset: eos_bit,
+                expected,
+                actual,
+            });
+        }
+        self.streams += 1;
+        Ok(())
+    }
+
+    /// Call after the last marker: errors if a stream was left unterminated or none exists.
+    pub fn finish(&self) -> Result<()> {
+        if self.open {
+            return Err(Bz2Error::InvalidFormat(
+                "truncated bzip2 stream: missing end-of-stream marker".into(),
+            ));
+        }
+        if self.streams == 0 {
+            return Err(Bz2Error::InvalidFormat(
+                "no complete bzip2 stream found (missing end-of-stream marker)".into(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Decompresses a single bzip2 block and returns the decompressed data.
@@ -345,6 +492,15 @@ pub fn decompress_block_into(
         }
     }
 
+    // A real bzip2 block always holds at least one byte. A block that decodes to nothing
+    // is a truncated/forged block (its CRC would be 0 and could otherwise match).
+    if out.is_empty() {
+        return Err(Bz2Error::InvalidFormat(format!(
+            "block at bit offset {} decodes to no data (truncated or corrupt)",
+            start_bit
+        )));
+    }
+
     // Verify the block CRC: 32 bits right after the 48-bit block magic.
     let expected = read_u32_bits(data, start_bit + 48).ok_or_else(|| {
         Bz2Error::InvalidFormat(format!("block at bit offset {} is truncated", start_bit))
@@ -363,9 +519,13 @@ pub fn decompress_block_into(
 /// Reads 32 bits (MSB first) starting at an arbitrary bit position.
 fn read_u32_bits(data: &[u8], bit: u64) -> Option<u32> {
     let byte = usize::try_from(bit / 8).ok()?;
-    let b = data.get(byte..byte.checked_add(5)?)?;
-    let v = u64::from_be_bytes([0, 0, 0, b[0], b[1], b[2], b[3], b[4]]);
-    Some((v >> (8 - bit % 8)) as u32)
+    let shift = bit % 8;
+    // A byte-aligned value spans 4 bytes; otherwise it straddles a 5th.
+    let need = if shift == 0 { 4 } else { 5 };
+    let b = data.get(byte..byte.checked_add(need)?)?;
+    let mut w = [0u8; 8];
+    w[3..3 + need].copy_from_slice(b);
+    Some((u64::from_be_bytes(w) >> (8 - shift)) as u32)
 }
 
 const CRC_TABLE: [u32; 256] = {

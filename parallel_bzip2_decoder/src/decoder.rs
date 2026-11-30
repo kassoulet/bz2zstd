@@ -34,7 +34,7 @@ use std::collections::HashMap;
 use std::io::{self, Read};
 use std::sync::Arc;
 
-use crate::{decompress_block_into, scan_blocks, Bz2Error, Result, Throttle};
+use crate::{decompress_block_into, scan_blocks_checked, Bz2Error, Result, Throttle};
 
 /// Parallel bzip2 decoder implementing the `Read` trait.
 ///
@@ -117,10 +117,10 @@ impl Bz2Decoder {
     /// The constructor sets up a three-stage pipeline:
     ///
     /// 1. **Driver thread**: Coordinates scanning and decompression
-    ///    - Calls `scan_blocks()` to get block boundaries
+    ///    - Calls `scan_blocks_checked()` to get block boundaries
     ///    - Feeds blocks to the worker pool via `par_bridge()`
     ///
-    /// 2. **Scanner thread** (inside `scan_blocks()`):
+    /// 2. **Scanner thread** (inside `scan_blocks_checked()`):
     ///    - Scans data in parallel chunks
     ///    - Sends block boundaries to the driver
     ///
@@ -158,7 +158,9 @@ impl Bz2Decoder {
         std::thread::spawn(move || {
             let slice = data_clone.as_ref().as_ref();
             // Get block boundaries from the scanner
-            let task_receiver = scan_blocks(data_clone.clone());
+            // Validated scan: header, combined stream CRC, and end-of-stream markers are
+            // checked, and a structural problem arrives as an `Err` item after the blocks.
+            let task_receiver = scan_blocks_checked(data_clone.clone());
 
             // Parallel decompression using Rayon
             // par_bridge() allows us to process an iterator in parallel
@@ -169,17 +171,20 @@ impl Bz2Decoder {
                 .par_bridge() // Convert to parallel iterator
                 .try_for_each_init(
                     Vec::new, // Thread-local scratch buffer (avoids allocations)
-                    |scratch, (idx, (start_bit, end_bit))| -> Result<()> {
+                    |scratch, (idx, item)| -> Result<()> {
                         let mut decomp_buf = Vec::new();
-                        // Decompress this block
-                        let res = decompress_block_into(
-                            slice,
-                            start_bit,
-                            end_bit,
-                            &mut decomp_buf,
-                            scratch,
-                        )
-                        .map(|()| decomp_buf);
+                        // Decompress this block (or forward the scanner's error)
+                        let res = item
+                            .and_then(|(start_bit, end_bit)| {
+                                decompress_block_into(
+                                    slice,
+                                    start_bit,
+                                    end_bit,
+                                    &mut decomp_buf,
+                                    scratch,
+                                )
+                            })
+                            .map(|()| decomp_buf);
                         let failed = res.is_err();
                         worker_throttle.wait(idx);
                         // Send result (or error) with index for reordering, so the

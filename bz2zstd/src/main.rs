@@ -48,7 +48,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 mod writer;
-use parallel_bzip2_decoder::{decompress_block_into, MarkerType, Scanner, Throttle};
+use parallel_bzip2_decoder::{
+    check_stream_header, decompress_block_into, MarkerType, Scanner, StreamValidator, Throttle,
+};
 use writer::OutputWriter;
 
 /// Command-line arguments for bz2zstd.
@@ -196,6 +198,9 @@ fn main() -> Result<()> {
         });
         return Ok(());
     }
+
+    // Refuse non-bzip2 input up front (before any output file is created).
+    check_stream_header(&mmap).context("Invalid input")?;
 
     // === MAIN PIPELINE SETUP ===
     //
@@ -366,9 +371,13 @@ fn main() -> Result<()> {
     // === STAGE 1: SCANNER THREAD ===
     //
     // Scans the bzip2 file for block boundaries and converts markers to block ranges.
+    // Structural stream errors found by the scanner (bad stream CRC, missing end-of-stream
+    // marker). Checked after the pipeline drains, so blocks before the problem are written.
+    let scan_error: std::sync::Mutex<Option<anyhow::Error>> = std::sync::Mutex::new(None);
     std::thread::scope(|s| {
         let mmap_ref = &mmap;
         let progress = progress.clone();
+        let scan_error = &scan_error;
 
         s.spawn(move || {
             let scanner = Scanner::new();
@@ -387,6 +396,10 @@ fn main() -> Result<()> {
             let mut chunk_buffer: HashMap<usize, Vec<(u64, MarkerType)>> = HashMap::new();
             let mut next_chunk_idx = 0;
             let mut current_block_start: Option<u64> = None;
+            let mut validator = StreamValidator::new(&mmap_ref[..]);
+            let fail = |e: parallel_bzip2_decoder::Bz2Error| {
+                *scan_error.lock().unwrap() = Some(anyhow::Error::from(e));
+            };
 
             for (idx, markers) in chunk_rx {
                 chunk_buffer.insert(idx, markers);
@@ -402,10 +415,13 @@ fn main() -> Result<()> {
                                         return; // Workers stopped, exit
                                     }
                                 }
+                                if let Err(e) = validator.on_block(marker_pos) {
+                                    fail(e);
+                                    return;
+                                }
                                 current_block_start = Some(marker_pos);
                             }
                             MarkerType::Eos => {
-                                stats.streams.fetch_add(1, Relaxed);
                                 // End-of-stream marker: end current block
                                 if let Some(start) = current_block_start {
                                     if task_sender.send((start, marker_pos)).is_err() {
@@ -413,6 +429,12 @@ fn main() -> Result<()> {
                                     }
                                     current_block_start = None;
                                 }
+                                // Verify the stream's combined CRC and terminate the stream.
+                                if let Err(e) = validator.on_eos(marker_pos) {
+                                    fail(e);
+                                    return;
+                                }
+                                stats.streams.fetch_add(1, Relaxed);
                             }
                         }
                     }
@@ -420,11 +442,9 @@ fn main() -> Result<()> {
                 }
             }
 
-            // Handle edge case: block without EOS marker (truncated file)
-            if let Some(start) = current_block_start {
-                eprintln!("Warning: Input stream appears to be truncated - found block without EOS marker");
-                let end = (mmap_ref.len() as u64) * 8;
-                let _ = task_sender.send((start, end));
+            // A block with no end-of-stream marker (truncated file), or no stream at all.
+            if let Err(e) = validator.finish() {
+                fail(e);
             }
         });
 
@@ -522,6 +542,9 @@ fn main() -> Result<()> {
 
     drop(result_sender);
     writer_handle.join().unwrap()?;
+    if let Some(e) = scan_error.lock().unwrap().take() {
+        return Err(e).context("Invalid or truncated bzip2 input");
+    }
     // Block ranges exclude the stream header/footer, so snap to 100% at the end.
     progress.finish();
 

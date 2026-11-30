@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Breaking:** `scan_blocks` now takes an `Arc<T: AsRef<[u8]>>` instead of `&[u8]`, avoiding a full copy of the input (e.g. memory-mapped files)
 
 ### Fixed
+- Invalid input is now rejected instead of silently producing empty or short output: a missing `BZh1`..`BZh9` header, a missing end-of-stream marker (file cut at a block boundary), a wrong combined stream CRC, and blocks that decode to no data are all errors. `bz2zstd` exits non-zero for non-bzip2 input before creating the output file. New public API: `scan_blocks_checked`, `check_stream_header`, `StreamValidator`, `Bz2Error::StreamCrcMismatch`; `scan_blocks` itself stays unvalidated
 - Peak memory no longer grows to the input size: the scanner processed chunks from the end of the file backwards (rayon LIFO), paging in the whole input before decoding started (16.7 GB RSS at `-j1` on a 92 GiB file)
 - `bz2zstd` now also releases the input pages shared by two adjacent blocks (one page per block was never released)
 - Block CRC is now verified; corrupt or truncated blocks return an error instead of silently producing bad/short output
