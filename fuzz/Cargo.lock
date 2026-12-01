@@ -185,7 +185,7 @@ dependencies = [
 
 [[package]]
 name = "parallel_bzip2_decoder"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "aho-corasick",
  "anyhow",
