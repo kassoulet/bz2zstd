@@ -1,4 +1,5 @@
 [![CI](https://github.com/kassoulet/bz2zstd/actions/workflows/ci.yml/badge.svg)](https://github.com/kassoulet/bz2zstd/actions/workflows/ci.yml)
+[![OpenSSF Scorecard](https://api.securityscorecards.dev/projects/github.com/kassoulet/bz2zstd/badge)](https://scorecard.dev/viewer/?uri=github.com/kassoulet/bz2zstd)
 [![Crates.io](https://img.shields.io/crates/v/bz2zstd.svg)](https://crates.io/crates/bz2zstd)
 [![Downloads](https://img.shields.io/crates/d/bz2zstd.svg)](https://crates.io/crates/bz2zstd)
 [![docs.rs](https://docs.rs/bz2zstd/badge.svg)](https://docs.rs/bz2zstd)

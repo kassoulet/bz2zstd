@@ -9,15 +9,23 @@ on:
 env:
   CARGO_TERM_COLOR: always
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
 
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
     - name: Install dependencies (Linux)
       if: runner.os == 'Linux'
@@ -33,18 +41,22 @@ jobs:
       if: runner.os == 'Windows'
       run: choco install zstandard bzip2
 
+    - name: Cache Rust build
+      uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
     - name: Check formatting
       run: cargo fmt -- --check
 
     - name: Lint with clippy
-      run: cargo clippy -- -D warnings
+      run: cargo clippy --locked -- -D warnings
 
     - name: Run tests
-      run: cargo test --verbose
+      run: cargo test --locked --verbose
 
   build-artifacts:
     name: Build Artifacts
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
       matrix:
         include:
@@ -62,7 +74,7 @@ jobs:
             binary_name: bz2zstd.exe
 
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
     - name: Install musl-tools (Linux)
       if: matrix.os == 'ubuntu-latest'
@@ -73,8 +85,13 @@ jobs:
     - name: Install Rust target
       run: rustup target add ${{ matrix.target }}
 
+    - name: Cache Rust build
+      uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      with:
+        key: ${{ matrix.target }}
+
     - name: Build binary
-      run: cargo build --release --target ${{ matrix.target }}
+      run: cargo build --release --locked --target ${{ matrix.target }}
 
     - name: Verify static binary (Linux)
       if: matrix.os == 'ubuntu-latest'
@@ -92,7 +109,41 @@ jobs:
         cp target/${{ matrix.target }}/release/${{ matrix.binary_name }} dist/${{ matrix.binary_name }}
 
     - name: Upload artifact
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
       with:
         name: ${{ matrix.artifact_name }}
         path: dist/${{ matrix.binary_name }}
+
+  audit:
+    name: Dependency and Secret Audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+    - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      with:
+        fetch-depth: 0
+
+    - name: Install audit tools
+      uses: taiki-e/install-action@b4a0145386adfac90a0e85917a881f5755a52721 # v2.90.15
+      with:
+        tool: cargo-audit,cargo-deny
+
+    - name: Audit dependencies
+      # Dev-only pprof -> inferno -> quick-xml advisories; pprof pins inferno 0.11.
+      run: cargo audit --ignore RUSTSEC-2026-0194 --ignore RUSTSEC-2026-0195
+
+    - name: Audit dependency licences
+      run: cargo deny check licenses
+
+    - name: Scan dependencies with osv-scanner
+      uses: google/osv-scanner-action/osv-scanner-action@32d3cd482bdadfb38b186c0ad1b031902d55d932 # v2.7.1
+
+    - name: Scan for secrets
+      uses: gitleaks/gitleaks-action@ff98106e4c7b2bc287b24eaf42907196329070c7 # v2.3.9
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        GITLEAKS_ENABLE_COMMENTS: "false"
+
+    - name: Lint shell scripts
+      run: shellcheck --severity=warning scripts/*.sh

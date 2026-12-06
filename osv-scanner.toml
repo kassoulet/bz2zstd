@@ -1,0 +1,18 @@
+# RUSTSEC-2026-0194/0195 reach us only through `pprof` -> `inferno` ->
+# `quick-xml`, a dev-dependency used for benchmark flamegraphs. `pprof` pins
+# `inferno 0.11`, which cannot use the patched quick-xml yet, and neither crate
+# is shipped. Revisit when pprof allows inferno 0.12+.
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0194"
+effectiveUntil = 2027-06-01
+reason = "dev-only pprof/inferno flamegraph dependency; no patched inferno 0.11 release"
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0195"
+effectiveUntil = 2027-06-01
+reason = "dev-only pprof/inferno flamegraph dependency; no patched inferno 0.11 release"
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2025-0119"
+effectiveUntil = 2027-06-01
+reason = "number_prefix is unmaintained but not vulnerable; it comes from indicatif 0.17, whose successor raises the MSRV"
