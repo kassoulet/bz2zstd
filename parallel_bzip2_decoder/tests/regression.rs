@@ -31,6 +31,26 @@ fn calculate_md5_from_bytes(data: &[u8]) -> String {
     output_str.split_whitespace().next().unwrap().to_string()
 }
 
+/// Fixtures that are valid bzip2 but deliberately refused by the safety
+/// checks: `ch255.bz2` is a 40-byte decompression bomb, and `trash.bz2` has a
+/// truncated second stream after a valid one. Matching the error message keeps
+/// the test from accepting an unrelated failure on those files.
+fn expected_rejection(
+    file_name: &str,
+    error: &parallel_bzip2_decoder::Bz2Error,
+) -> Option<&'static str> {
+    let message = error.to_string();
+    match file_name {
+        "ch255.bz2" if message.contains("Decompression limit exceeded") => {
+            Some("decompression bomb rejected by the block size limit")
+        }
+        "trash.bz2" if message.contains("truncated bzip2 stream") => {
+            Some("trailing truncated stream rejected by stream validation")
+        }
+        _ => None,
+    }
+}
+
 #[test]
 fn test_regression_lbzip2_samples() {
     let test_dir = Path::new(TEST_DIR);
@@ -85,6 +105,11 @@ fn test_regression_lbzip2_samples() {
             let decoded_result = parallel_bzip2_decoder::decompress_file(&path);
 
             if let Err(e) = decoded_result {
+                if let Some(reason) = expected_rejection(&file_name, &e) {
+                    println!("Expected rejection for {:?}: {}", file_name, reason);
+                    let _ = fs::remove_file(&expected_output_path);
+                    continue;
+                }
                 println!("FAILURE: decompress_file failed on {:?}: {}", path, e);
                 failures.push(format!("decompress_file failed on {:?}", file_name));
                 let _ = fs::remove_file(&expected_output_path);
