@@ -2,10 +2,7 @@
 [![OpenSSF Scorecard](https://api.securityscorecards.dev/projects/github.com/kassoulet/bz2zstd/badge)](https://scorecard.dev/viewer/?uri=github.com/kassoulet/bz2zstd)
 [![Crates.io](https://img.shields.io/crates/v/bz2zstd.svg)](https://crates.io/crates/bz2zstd)
 [![Downloads](https://img.shields.io/crates/d/bz2zstd.svg)](https://crates.io/crates/bz2zstd)
-[![docs.rs](https://docs.rs/bz2zstd/badge.svg)](https://docs.rs/bz2zstd)
 [![License](https://img.shields.io/crates/l/bz2zstd.svg)](LICENSE)
-[![Crates.io (parallel_bzip2_decoder)](https://img.shields.io/crates/v/parallel_bzip2_decoder.svg)](https://crates.io/crates/parallel_bzip2_decoder)
-[![docs.rs (parallel_bzip2_decoder)](https://docs.rs/parallel_bzip2_decoder/badge.svg)](https://docs.rs/parallel_bzip2_decoder)
 
 # bz2zstd
 
